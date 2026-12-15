@@ -43,6 +43,7 @@ module vieu import cvw::*;  #(parameter cvw_t P)
   input logic                         ControllerValidD,
   output logic                        ExecutionUnitReadyD,
   output logic                        ExecutionUnitResultValidW,
+  output logic                        HoldE,                          // stall the VRF bank stream: the bank has beats left
   output logic [P.VPU_QUEUEDEPTH-1:0] ExecutionUnitOrderW,
   input logic [P.VPU_QUEUEDEPTH-1:0]  ExecutionUnitOrderD,
    // control from the controller
@@ -85,6 +86,9 @@ module vieu import cvw::*;  #(parameter cvw_t P)
   // might have to bring back notconsummedW and the localStall back when later making svrf entries less than EU number
 
   localparam BEATBITLEN = $clog2((P.VLEN/P.ELEN) + 1);
+  // the lanes pack SEW elements into ELEN bits, so a beat is VPU_INT_BLEN bits at any SEW and a bank holds a fixed number
+  localparam BANKBEATS  = P.VPU_BLEN / P.VPU_INT_BLEN;
+  localparam BANKBEATW  = (BANKBEATS > 1) ? $clog2(BANKBEATS) : 1;
   //localparam VLBITLEN = $clog2(P.VLEN);
   localparam XLENTOINTLANES = P.VPU_INT_BLEN / P.XLEN;
 
@@ -118,12 +122,17 @@ module vieu import cvw::*;  #(parameter cvw_t P)
   logic       VALUResultSrcW;
 
   logic [BEATBITLEN-1:0] BeatE, BeatM;
+  logic [BEATBITLEN-1:0] LastBeatE;           // last beat of the micro-op
+  logic                  ExtraBeatE;          // run one beat past the end of the register
   logic                  CaptureD;
   logic                  ExecutionUnitResultValidE, ExecutionUnitResultValidM;
   logic [P.VPU_QUEUEDEPTH-1:0] ExecutionUnitOrderE, ExecutionUnitOrderM;
 
   logic [P.XLEN-1:0]         R1E;                 // scalar rs1 captured with the micro-op
   logic [P.VPU_INT_BLEN-1:0] VRD1E, VRD2E, VRD3E; // operand beat in Execute
+  logic [P.VPU_BLEN-1:0]     VRD1BankE, VRD2BankE, VRD3BankE; // operand bank in Execute
+  logic [BANKBEATW-1:0]      BankBeatE;      // beat within the bank
+  logic                      BankLoadE;      // load the operand banks from the stream
   logic [P.VLEN-1:0]         v0E;                 // v0 from the first element of the current beat
   logic [P.VLEN-1:0]         V0NextE;             // v0 from the first element of the next beat
   logic [P.VLEN-1:0]         V0LoadD;             // v0 of a new micro-op, or v0E shifted to the next beat
@@ -155,10 +164,12 @@ module vieu import cvw::*;  #(parameter cvw_t P)
   assign VUImmE = (VLaneSelectE == 3'b011);
   assign VImmE = {P.VPU_INT_LANES{{(P.ELEN-5){InstrE[19] & ~VUImmE}}, InstrE[19:15]}};
 
-  // slidedown runs one extra beat past the last
-  vieufsm #(BEATBITLEN) vieufsm(.clk, .reset, .VectorFlushE, .LocalStallE(VectorStallE),
-                       .ControllerValidD, .LastBeatE(BEATBITLEN'(P.VPU_INT_MAX_BEATS - 1) + BEATBITLEN'(VLaneSelectE[2] & Funct6E[0])),
-                       .ExecutionUnitReadyD, .CaptureD, .BeatE, .ExecutionUnitResultValidE, .BeatValidE);
+  // every beat of the register is computed; the sVRF keeps only the bytes of active elements
+  assign ExtraBeatE = VLaneSelectE[2] & Funct6E[0];  // slidedown
+  assign LastBeatE  = BEATBITLEN'(P.VPU_INT_MAX_BEATS - 1) + BEATBITLEN'(ExtraBeatE);
+  veufsm #(BEATBITLEN, BANKBEATW) veufsm(.clk, .reset, .LocalStallE(VectorStallE), .ControllerValidD, .LastBeatE,
+                       .BankLastBeatE(BANKBEATW'(BANKBEATS - 1)), .ExecutionUnitReadyD, .CaptureD, .BeatE, .BankBeatE, .BeatValidE,
+                       .BeatDoneE(), .ExecutionUnitResultValidE, .HoldE, .BankLoadE);
 
   flopenrc #(P.XLEN) R1EReg  (clk, reset, VectorFlushE, ~VectorStallE & CaptureD, R1D,   R1E);
   flopenrc #($clog2(P.VLEN)+1) VEReg(clk, reset, VectorFlushE, ~VectorStallE & CaptureD, VLD, VLE);
@@ -180,12 +191,14 @@ module vieu import cvw::*;  #(parameter cvw_t P)
   mux2 #(P.VLEN) v0mux(V0NextE, v0D, CaptureD, V0LoadD);
   flopenrc #(P.VLEN) v0EReg  (clk, reset, VectorFlushE, ~VectorStallE & (CaptureD | BeatValidE), V0LoadD, v0E);
 
-  // take one beat per cycle from the stream
+  // take a bank from the stream with the micro-op and after each bank's last beat, and the bank's beats from it
   // not cleared by flush
-  // stream holds while Execute stalls
-  flopenr #(P.VPU_INT_BLEN) VRD1EReg(clk, reset, ~VectorStallE, VRD1D, VRD1E);
-  flopenr #(P.VPU_INT_BLEN) VRD2EReg(clk, reset, ~VectorStallE, VRD2D, VRD2E);
-  flopenr #(P.VPU_INT_BLEN) VRD3EReg(clk, reset, ~VectorStallE, VRD3D, VRD3E);
+  flopenr #(P.VPU_BLEN) VRD1EReg(clk, reset, BankLoadE, VRD1D, VRD1BankE);
+  flopenr #(P.VPU_BLEN) VRD2EReg(clk, reset, BankLoadE, VRD2D, VRD2BankE);
+  flopenr #(P.VPU_BLEN) VRD3EReg(clk, reset, BankLoadE, VRD3D, VRD3BankE);
+  assign VRD1E = VRD1BankE[P.VPU_INT_BLEN*BankBeatE +: P.VPU_INT_BLEN];
+  assign VRD2E = VRD2BankE[P.VPU_INT_BLEN*BankBeatE +: P.VPU_INT_BLEN];
+  assign VRD3E = VRD3BankE[P.VPU_INT_BLEN*BankBeatE +: P.VPU_INT_BLEN];
 
   // unlike the integer controller and datapath, the controller must be pipelined inside the vieu, because the
   // controll is routed to different EUs.

@@ -22,6 +22,7 @@ module vfeu import cvw::*, fpu_pkg::*;  #(parameter cvw_t P, parameter fpu_t FP)
   input  logic                         clk, reset,
   // Hazards
   input  logic                         VectorStallE, StallM, StallW,
+  output logic                         HoldE,                    // stall the VRF bank stream: the bank has beats left
   input  logic                         VectorFlushE, VectorFlushM, FlushW,
   // Flow control
   input  logic                         ControllerValidD,         // controller has a micro-op for vfeu
@@ -63,12 +64,12 @@ module vfeu import cvw::*, fpu_pkg::*;  #(parameter cvw_t P, parameter fpu_t FP)
   localparam LOGLANES = $clog2(P.VPU_FP_LANES);
   localparam LOGVLEN  = $clog2(P.VLEN);
   localparam BEATW    = $clog2(P.VLEN/16);                     // beat index width (16-bit reduction has most beats)
+  localparam BANKBEATW = $clog2(P.VPU_BLEN/16);                // beat index width within a VRF bank
   localparam SVRFBEATW = $clog2((P.VLEN/P.ELEN) + 1);          // sVRF bank number width
   localparam LOGBLEN  = $clog2(P.VPU_INT_BLEN);                // sVRF bank width, TODO: fix to BLEN across EU types
 
   logic                       CaptureD;
   logic [P.VPU_BANKS-1:0]     CaptureBankD;                    // VRF bank b of the captured micro-op is at the read ports
-  logic                       FsmReadyD;                       // vieufsm is ready, before the E stall
   logic                       LocalStallE;
   logic                       BubbleM;                         // E holds its beat while M moves on
   logic                       DivBusyE;                        // a lane is dividing, so E holds
@@ -77,6 +78,8 @@ module vfeu import cvw::*, fpu_pkg::*;  #(parameter cvw_t P, parameter fpu_t FP)
   logic [BEATW-1:0]           BeatE;                           // beat of the micro-op
   logic [BEATW-1:0]           BeatM;
   logic [BEATW-1:0]           LastBeatD, LastBeatE;            // index of the last beat
+  logic [BANKBEATW-1:0]       BankLastBeatD, BankLastBeatE;    // index of the last beat in a VRF bank
+  logic                       BankHoldE;                       // the bank has beats left, unused while vfeu keeps whole registers
   logic                       ExecutionUnitResultValidE, ExecutionUnitResultValidM;
   logic                       BeatValidE, BeatValidM, BeatValidW;
   logic                       ResultValidW;                    // last beat in W
@@ -136,16 +139,19 @@ module vfeu import cvw::*, fpu_pkg::*;  #(parameter cvw_t P, parameter fpu_t FP)
   assign BubbleM     = LocalStallE & ~StallM;
 
   // Beat sequencing: one element per lane, so the beat count depends on EEW
-  // TODO: vieufsm is ready during a stall, so vfeu guards it until a shared EU FSM
-  vieufsm #(BEATW) vieufsm(.clk, .reset, .VectorFlushE, .LocalStallE, .ControllerValidD(ControllerValidD & ~LocalStallE),
-    .LastBeatE, .ExecutionUnitReadyD(FsmReadyD), .CaptureD, .BeatE, .ExecutionUnitResultValidE, .BeatValidE);
-  assign ExecutionUnitReadyD = FsmReadyD & ~LocalStallE;
-  assign BeatDoneE           = BeatValidE & ~LocalStallE;
+  veufsm #(BEATW, BANKBEATW) veufsm(.clk, .reset, .LocalStallE, .ControllerValidD, .LastBeatE, .BankLastBeatE,
+    .ExecutionUnitReadyD, .CaptureD, .BeatE, .BankBeatE(), .BeatValidE, .BeatDoneE, .ExecutionUnitResultValidE,
+    .HoldE(BankHoldE), .BankLoadE());
+  // *** vfeu keeps every bank of its operands, so it never holds the bank stream.  A hold would only stall the other EUs.
+  // Drive HoldE from BankHoldE, and load one operand bank on the FSM's BankLoadE, once vfeu keeps one bank.
+  assign HoldE = 1'b0;
 
   // The wider of vd and vs2 sets EEW width in a micro-op
   // Reduction runs serially in lane 0
   assign BeatEEWD  = (VdEEWD > Vs2EEWD & ~VReductionD) ? VdEEWD : Vs2EEWD;
   assign LastBeatD = {BEATW{1'b1}} >> (BeatEEWD - 3'd4 + (VReductionD ? 3'd0 : 3'(LOGLANES)));
+  // a VRF bank holds n = BLEN/(SEW*lanes) beats
+  assign BankLastBeatD = {BANKBEATW{1'b1}} >> (BeatEEWD - 3'd4 + (VReductionD ? 3'd0 : 3'(LOGLANES)));
 
   // Frm, or the static rounding mode of the rtz and rod converts
   mux2 #(3) frmmux(FrmD, VFRmD, VFStaticRmD, FrmFinalD);
@@ -162,11 +168,11 @@ module vfeu import cvw::*, fpu_pkg::*;  #(parameter cvw_t P, parameter fpu_t FP)
   flopenrc #(P.FLEN) FRD1EReg(clk, reset, VectorFlushE, CaptureD, FRD1D, FRD1E);
   flopenrc #(P.XLEN) VLEReg  (clk, reset, VectorFlushE, CaptureD, VLD,   VLE);
 
-  flopenrc #(40+BEATW+P.VPU_QUEUEDEPTH) ControlRegE(clk, reset, VectorFlushE, CaptureD,
+  flopenrc #(40+BEATW+BANKBEATW+P.VPU_QUEUEDEPTH) ControlRegE(clk, reset, VectorFlushE, CaptureD,
     {VFUnitD, VFOpCtrlD, VFToIntD, VFOperandOrderD, FrmFinalD, VALUSrcAD, VFMoveD, VFMergeD, VScalarMoveD, VReductionD, VMD,
-     VdEEWD, Vs2EEWD, Vs1EEWD, BeatEEWD, MicroOpD, VdFinalD, VRegWriteD, LastBeatD, ExecutionUnitOrderD},
+     VdEEWD, Vs2EEWD, Vs1EEWD, BeatEEWD, MicroOpD, VdFinalD, VRegWriteD, LastBeatD, BankLastBeatD, ExecutionUnitOrderD},
     {VFUnitE, VFOpCtrlE, VFToIntE, VFOperandOrderE, FrmFinalE, VALUSrcAE, VFMoveE, VFMergeE, VScalarMoveE, VReductionE, VME,
-     VdEEWE, Vs2EEWE, Vs1EEWE, BeatEEWE, MicroOpE, VdFinalE, VRegWriteE, LastBeatE, ExecutionUnitOrderE});
+     VdEEWE, Vs2EEWE, Vs1EEWE, BeatEEWE, MicroOpE, VdFinalE, VRegWriteE, LastBeatE, BankLastBeatE, ExecutionUnitOrderE});
 
   assign {RecOpE, ClassOpE, SgnOpE, CmpOpE, CvtOpE, DivOpE, FmaOpE} = 7'b0000001 << VFUnitE;
   assign SignExtE = CvtOpE & VFOpCtrlE[2] & VFOpCtrlE[0];

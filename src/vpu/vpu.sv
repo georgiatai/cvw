@@ -124,6 +124,9 @@ module vpu import cvw::*;  #(parameter cvw_t P) (
 
   logic [P.VPU_EU-1:0] ControllerValidD;
   logic [P.VPU_EU-1:0] ExecutionUnitReadyD;
+  logic [P.VPU_EU-1:0] EUHoldE;                 // EU holds the VRF bank stream for the rest of its bank's beats
+  logic [P.VPU_EU-1:0] EUStallE;                // stall of each EU's Execute stage
+  logic                StreamStallE;            // VRF bank stream is held
   logic [P.VPU_EU-1:0] ExecutionUnitResultValidW;
   logic [P.VPU_QUEUEDEPTH-1:0] ExecutionUnitOrderW [P.VPU_EU-1:0];
   logic [P.VPU_QUEUEDEPTH-1:0] ExecutionUnitOrderD [P.VPU_EU-1:0];
@@ -192,6 +195,17 @@ module vpu import cvw::*;  #(parameter cvw_t P) (
   // *** byte enables are all ones until masking is added
   for (i = P.VPU_INT_EU; i < P.VPU_EU; i++) assign VIEUByteMaskW[i] = '1;
 
+  // VRF bank stream stalls.  All EUs read operands from one VRF stream, which moves one bank per cycle.  An EU that keeps
+  // one bank of its operands and needs several beats to use it raises EUHoldE, so the next bank is not lost.
+  //   StreamStallE: stops the stream (VRF read requests and active mask delay) for a hazard stall or any EU's hold.
+  //   EUStallE[i]:  stalls EU i's Execute for a hazard stall, or for another EU's hold unless EU i is holding too.
+  //                  A holding EU must keep running to reach its bank's last beat and release the stream, or it would deadlock.
+  // EUHoldE must come from registered state (veufsm), or the holds and stalls form a combinational loop.
+  // *** the controller should fold the holds into each EU's LocalStallE
+  for (i = P.VPU_INT_EU; i < P.VPU_INT_EU + P.VPU_LSU_EU; i++) assign EUHoldE[i] = 1'b0;  // vlsuif never holds
+  assign StreamStallE = VectorStallE | (|EUHoldE);
+  assign EUStallE     = {P.VPU_EU{StreamStallE}} & ~EUHoldE | {P.VPU_EU{VectorStallE}};
+
   // Old vd streams from VRF banks and fills micro-op's sVRF entry before its result beats arrive
   vactivemask #(P.VLEN) vactivemask(.VLD(VLD[$clog2(P.VLEN):0]), .VdEEWD, .MicroOpIndexD, .VMaskedD, .VWriteElementsD, .v0D,
                                    .ActiveByteMaskD);
@@ -200,7 +214,7 @@ module vpu import cvw::*;  #(parameter cvw_t P) (
   for (i = 0; i < P.VPU_BANKS; i++) begin : activedelay
     logic [P.VPU_BLEN/8-1:0] Delay [i:0];
     assign Delay[0] = ActiveByteMaskD[i*P.VPU_BLEN/8 +: P.VPU_BLEN/8];
-    for (genvar j = 1; j <= i; j++) flopenr #(P.VPU_BLEN/8) delayreg(clk, reset, ~VectorStallE, Delay[j-1], Delay[j]);
+    for (genvar j = 1; j <= i; j++) flopenr #(P.VPU_BLEN/8) delayreg(clk, reset, ~StreamStallE, Delay[j-1], Delay[j]);
     assign ActiveBankMask[i] = Delay[i];
   end
 
@@ -217,7 +231,7 @@ module vpu import cvw::*;  #(parameter cvw_t P) (
   assign DirectVs1D = '0;
   assign DirectVs2D = '0;
 
-  vregfile #(P) vregfile(.clk, .reset, .VectorStallE,
+  vregfile #(P) vregfile(.clk, .reset, .VectorStallE(StreamStallE),
                               .Vs1D(Vs1FinalD), .Vs2D(Vs2FinalD), .VdD(VdFinalD), .OldVdD(EnqueueD), .OrderD, .EUD(ControllerValidD),
                               .DirectAccessD, .DirectVs1D, .DirectVs2D, .BanksDrainedD,
                               .VRD1(VRD1D), .VRD2(VRD2D), .VRD3(VRD3D), .EUVRD1(EUVRD1D), .EUVRD2(EUVRD2D), .EUVRD3(EUVRD3D),
@@ -226,8 +240,8 @@ module vpu import cvw::*;  #(parameter cvw_t P) (
 
 
   for(i = 0; i < P.VPU_INT_EU; i++) begin : vieu
-    vieu #(P) vieu(.clk, .reset, .VectorStallE, .StallM, .StallW, .VectorFlushE, .VectorFlushM, .FlushW,
-                   .ExecutionUnitResultValidW(ExecutionUnitResultValidW[i]),
+    vieu #(P) vieu(.clk, .reset, .VectorStallE(EUStallE[i]), .StallM, .StallW, .VectorFlushE, .VectorFlushM, .FlushW,
+                   .ExecutionUnitResultValidW(ExecutionUnitResultValidW[i]), .HoldE(EUHoldE[i]),
                    .InstrD, .PCD, .ExecutionUnitOrderD(ExecutionUnitOrderD[i]), .ExecutionUnitOrderW(ExecutionUnitOrderW[i]),
                    .ControllerValidD(ControllerValidD[i]), .ExecutionUnitReadyD(ExecutionUnitReadyD[i]), .VMD, .Funct3D, .Funct6D,
                    .VdFinalD, .RegWriteD(VWriteIntD), .VRegWriteD, .VALUSrcAD, .VALUResultSrcD, .VSEWD(VTYPED[5:3]), .VALUSelectD, .VSubD, .VRSubD, .VMaxD, .VUnsignedD,
@@ -240,7 +254,7 @@ module vpu import cvw::*;  #(parameter cvw_t P) (
   // vector load/store interface: exactly one (P.VPU_LSU_EU == 1), at EU index P.VPU_INT_EU
   // *** should take the vs3 stream, keeping simple for now
   for(i = 0; i < P.VPU_LSU_EU; i++) begin : vlsuif
-    vlsuif #(P) vlsuif(.clk, .reset, .VectorStallE, .StallM, .StallW, .VectorFlushE, .VectorFlushM, .FlushW,
+    vlsuif #(P) vlsuif(.clk, .reset, .VectorStallE(EUStallE[i+P.VPU_INT_EU]), .StallM, .StallW, .VectorFlushE, .VectorFlushM, .FlushW,
                        .R1D, .VWidthD(InstrD[14:12]), .VdFinalD,
                        .ValidD(ControllerValidD[i+P.VPU_INT_EU]), .ReadyD(ExecutionUnitReadyD[i+P.VPU_INT_EU]),
                        .ExecutionUnitOrderD(ExecutionUnitOrderD[i+P.VPU_INT_EU]),
@@ -256,7 +270,7 @@ module vpu import cvw::*;  #(parameter cvw_t P) (
 
   for(i = 0; i < P.VPU_FP_EU; i++) begin : vfeu
     localparam EU = i + P.VPU_INT_EU + P.VPU_LSU_EU;
-    vfeu #(P, FP) vfeu(.clk, .reset, .VectorStallE, .StallM, .StallW, .VectorFlushE, .VectorFlushM, .FlushW,
+    vfeu #(P, FP) vfeu(.clk, .reset, .VectorStallE(EUStallE[EU]), .HoldE(EUHoldE[EU]), .StallM, .StallW, .VectorFlushE, .VectorFlushM, .FlushW,
                        .ControllerValidD(ControllerValidD[EU]), .ExecutionUnitReadyD(ExecutionUnitReadyD[EU]),
                        .ExecutionUnitResultValidW(ExecutionUnitResultValidW[EU]),
                        .ExecutionUnitOrderD(ExecutionUnitOrderD[EU]), .ExecutionUnitOrderW(ExecutionUnitOrderW[EU]),
